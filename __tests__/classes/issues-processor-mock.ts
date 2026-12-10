@@ -5,6 +5,7 @@ import {IIssuesProcessorOptions} from '../../src/interfaces/issues-processor-opt
 import {IPullRequest} from '../../src/interfaces/pull-request.js';
 import {IState} from '../../src/interfaces/state/state.js';
 import {IIssueEvent} from '../../src/interfaces/issue-event.js';
+import {IStalePullRequestTracker} from '../../src/interfaces/state/stale-pull-request-tracker.js';
 
 export class IssuesProcessorMock extends IssuesProcessor {
   constructor(
@@ -27,9 +28,10 @@ export class IssuesProcessorMock extends IssuesProcessor {
       staleLabel: string,
       events: IIssueEvent[]
     ) => Promise<boolean>,
-    getPullRequest?: (issue: Issue) => Promise<IPullRequest | undefined | void>
+    getPullRequest?: (issue: Issue) => Promise<IPullRequest | undefined | void>,
+    stalePullRequestTracker?: IStalePullRequestTracker
   ) {
-    super(options, state);
+    super(options, state, stalePullRequestTracker);
 
     if (getIssues) {
       this.getIssues = getIssues;

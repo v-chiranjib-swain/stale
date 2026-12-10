@@ -29,6 +29,9 @@ import {IState} from '../interfaces/state/state.js';
 import {IRateLimit} from '../interfaces/rate-limit.js';
 import {RateLimit} from './rate-limit.js';
 import {getSortField} from '../functions/get-sort-field.js';
+import {isValidHeadSha} from '../functions/is-valid-head-sha.js';
+import {IStalePullRequestTracker} from '../interfaces/state/stale-pull-request-tracker.js';
+import {IStalePullRequestSnapshot} from '../interfaces/state/stale-pull-request-snapshot.js';
 
 /***
  * Handle processing of issues for staleness/closure.
@@ -77,10 +80,25 @@ export class IssuesProcessor {
   readonly statistics: Statistics | undefined;
   private readonly _logger: Logger = new Logger();
   private readonly state: IState;
+  private readonly stalePullRequestTracker:
+    IStalePullRequestTracker | undefined;
+  private readonly deferredIssues = new Set<number>();
+  private readonly _pullRequestRequests = new WeakMap<
+    Issue,
+    Promise<IPullRequest | undefined | void>
+  >();
 
-  constructor(options: IIssuesProcessorOptions, state: IState) {
+  constructor(
+    options: IIssuesProcessorOptions,
+    state: IState,
+    stalePullRequestTracker?: IStalePullRequestTracker
+  ) {
     this.options = options;
     this.state = state;
+    this.stalePullRequestTracker =
+      (options.removePrStaleWhenUpdated ?? options.removeStaleWhenUpdated)
+        ? stalePullRequestTracker
+        : undefined;
     this.client = getOctokit(this.options.repoToken, undefined, retry);
     this.operations = new StaleOperations(this.options);
 
@@ -109,6 +127,7 @@ export class IssuesProcessor {
     const issues: Issue[] = await this.getIssues(page);
 
     if (issues.length <= 0) {
+      await this.stalePullRequestTracker?.prune();
       this._logger.info(
         LoggerService.green(`No more issues found to process. Exiting...`)
       );
@@ -129,6 +148,16 @@ export class IssuesProcessor {
           ` issue${issues.length > 1 ? 's' : ''}...`
         )}`
       );
+    }
+
+    for (const issue of issues) {
+      if (issue.isPullRequest) {
+        this.stalePullRequestTracker?.observe(
+          issue.number,
+          issue.isStale,
+          this.options.stalePrLabel
+        );
+      }
     }
 
     const labelsToRemoveWhenStale: string[] = wordsToList(
@@ -163,7 +192,16 @@ export class IssuesProcessor {
           labelsToRemoveWhenStale
         );
       });
-      this.state.addIssueToProcessed(issue);
+      if (issue.isPullRequest) {
+        this.stalePullRequestTracker?.observe(
+          issue.number,
+          issue.isStale,
+          this.options.stalePrLabel
+        );
+      }
+      if (!this.deferredIssues.has(issue.number)) {
+        this.state.addIssueToProcessed(issue);
+      }
     }
 
     if (!this.operations.hasRemainingOperations()) {
@@ -480,6 +518,8 @@ export class IssuesProcessor {
       return; // Don't process draft PR
     }
 
+    let staleLabelAddedThisRun = false;
+
     // Determine if this issue needs to be marked stale first
     if (!issue.isStale) {
       issueLogger.info(`This $$type is not stale`);
@@ -528,7 +568,12 @@ export class IssuesProcessor {
               this._getDaysBeforeStaleUsedOptionName(issue)
             )} (${LoggerService.cyan(daysBeforeStale)})`
           );
-          await this._markStale(issue, staleMessage, staleLabel, skipMessage);
+          staleLabelAddedThisRun = await this._markStale(
+            issue,
+            staleMessage,
+            staleLabel,
+            skipMessage
+          );
           issue.isStale = true; // This issue is now considered stale
           issue.markedStaleThisRun = true;
           issueLogger.info(`This $$type is now stale`);
@@ -567,7 +612,8 @@ export class IssuesProcessor {
         labelsToRemoveWhenUnstale,
         labelsToRemoveWhenStale,
         closeMessage,
-        closeLabel
+        closeLabel,
+        staleLabelAddedThisRun
       );
     }
 
@@ -700,7 +746,30 @@ export class IssuesProcessor {
     });
   }
 
-  async getPullRequest(issue: Issue): Promise<IPullRequest | undefined | void> {
+  async getPullRequest(
+    issue: Issue,
+    forceFresh = false
+  ): Promise<IPullRequest | undefined | void> {
+    const cachedPullRequest = this._pullRequestRequests.get(issue);
+    if (!forceFresh && cachedPullRequest) {
+      return cachedPullRequest;
+    }
+
+    if (!this.operations.hasRemainingOperations()) {
+      new IssueLogger(issue).warning(
+        'Could not read PR details because the operations-per-run limit is exhausted'
+      );
+      return undefined;
+    }
+
+    const pullRequestRequest = this._fetchPullRequest(issue);
+    this._pullRequestRequests.set(issue, pullRequestRequest);
+    return pullRequestRequest;
+  }
+
+  private async _fetchPullRequest(
+    issue: Issue
+  ): Promise<IPullRequest | undefined | void> {
     const issueLogger: IssueLogger = new IssueLogger(issue);
 
     try {
@@ -740,6 +809,122 @@ export class IssuesProcessor {
     }
   }
 
+  private async _captureStalePullRequestHead(
+    issue: Issue,
+    staleLabel: string,
+    staleLabelDate: string
+  ): Promise<boolean> {
+    if (!this.stalePullRequestTracker || this.options.debugOnly) {
+      return true;
+    }
+
+    const issueLogger = new IssueLogger(issue);
+    if (!this.operations.hasRemainingOperations()) {
+      issueLogger.warning(
+        'Could not save an initial PR head baseline because the operations-per-run limit is exhausted'
+      );
+      return false;
+    }
+
+    const pullRequest = await this.getPullRequest(issue, true);
+    const headSha = pullRequest?.head?.sha;
+    if (!isValidHeadSha(headSha)) {
+      issueLogger.warning(
+        'Could not save an initial PR head baseline because the current PR head could not be read or was invalid'
+      );
+      return false;
+    }
+
+    const saved = await this.stalePullRequestTracker.save(
+      issue.number,
+      staleLabel,
+      staleLabelDate,
+      headSha
+    );
+    if (!saved) {
+      issueLogger.warning(
+        'Could not persist the initial PR head baseline; later updates will use the conservative missing-baseline behavior'
+      );
+    }
+    return saved;
+  }
+
+  private async _checkPullRequestHeadActivity(
+    issue: Issue,
+    staleLabel: string,
+    staleLabelDate: string,
+    unstaleOperations: number
+  ): Promise<'changed' | 'unchanged' | 'unavailable'> {
+    const issueLogger = new IssueLogger(issue);
+    const snapshot: IStalePullRequestSnapshot | undefined =
+      await this.stalePullRequestTracker?.get(
+        issue.number,
+        staleLabel,
+        staleLabelDate
+      );
+
+    if (
+      !this._pullRequestRequests.has(issue) &&
+      !this.operations.hasRemainingOperations()
+    ) {
+      issueLogger.warning(
+        'Could not verify PR activity because the operations-per-run limit does not leave capacity for the PR read'
+      );
+      return 'unavailable';
+    }
+
+    const pullRequest = await this.getPullRequest(issue);
+    const currentHeadSha = pullRequest?.head?.sha;
+    if (!isValidHeadSha(currentHeadSha)) {
+      issueLogger.warning(
+        'Could not verify PR activity because the current PR head could not be read or was invalid; keeping the stale label'
+      );
+      return 'unavailable';
+    }
+
+    if (!snapshot) {
+      const saved = await this.stalePullRequestTracker?.save(
+        issue.number,
+        staleLabel,
+        staleLabelDate,
+        currentHeadSha
+      );
+      if (saved) {
+        issueLogger.info(
+          'The PR head baseline was missing; recorded the current head and kept the stale label'
+        );
+      } else {
+        issueLogger.warning(
+          'The PR head baseline was missing and could not be persisted; keeping the stale label'
+        );
+      }
+      return 'unavailable';
+    }
+
+    if (snapshot.headSha.toLowerCase() !== currentHeadSha.toLowerCase()) {
+      if (this.operations.getRemainingOperationsCount() < unstaleOperations) {
+        issueLogger.warning(
+          'Could not remove the stale label because the operations-per-run limit does not leave capacity for unstale operations'
+        );
+        return 'unavailable';
+      }
+      issueLogger.info('The PR head changed since it was marked stale');
+      return 'changed';
+    }
+
+    if (!this.operations.hasRemainingOperations()) {
+      issueLogger.warning(
+        'Deferring further PR processing because the operations-per-run limit is exhausted'
+      );
+      return 'unavailable';
+    }
+
+    issueLogger.info(
+      `Ignoring $$type update because the PR head is unchanged and only the stale label was added`
+    );
+    return 'unchanged';
+  }
+
   // handle all of the stale issue logic when we find a stale issue
   private async _processStaleIssue(
     issue: Issue,
@@ -749,7 +934,8 @@ export class IssuesProcessor {
     labelsToRemoveWhenUnstale: Readonly<string>[],
     labelsToRemoveWhenStale: Readonly<string>[],
     closeMessage?: string,
-    closeLabel?: string
+    closeLabel?: string,
+    staleLabelAddedThisRun = false
   ) {
     const issueLogger: IssueLogger = new IssueLogger(issue);
     const {creationDate, events} = await this.getLabelCreationDate(
@@ -760,6 +946,9 @@ export class IssuesProcessor {
     issueLogger.info(
       `$$type marked stale on: ${LoggerService.cyan(markedStaleOn)}`
     );
+
+    const shouldRemoveStaleWhenUpdated: boolean =
+      this._shouldRemoveStaleWhenUpdated(issue);
 
     const issueHasCommentsSinceStale: boolean = await this._hasCommentsSince(
       issue,
@@ -780,9 +969,6 @@ export class IssuesProcessor {
       `Days before $$type close: ${LoggerService.cyan(daysBeforeClose)}`
     );
 
-    const shouldRemoveStaleWhenUpdated: boolean =
-      this._shouldRemoveStaleWhenUpdated(issue);
-
     issueLogger.info(
       `The option ${issueLogger.createOptionLink(
         this._getRemoveStaleWhenUpdatedUsedOptionName(issue)
@@ -797,6 +983,29 @@ export class IssuesProcessor {
       );
     }
 
+    if (
+      issue.isPullRequest &&
+      shouldRemoveStaleWhenUpdated &&
+      issue.markedStaleThisRun &&
+      staleLabelAddedThisRun &&
+      !this.options.debugOnly
+    ) {
+      if (!this.stalePullRequestTracker) {
+        this.deferredIssues.add(issue.number);
+        issueLogger.warning(
+          'Deferring further processing because PR head tracking is unavailable'
+        );
+        return;
+      }
+      if (!this.operations.hasRemainingOperations()) {
+        this.deferredIssues.add(issue.number);
+        issueLogger.warning(
+          'Deferring further processing because the operations-per-run limit is exhausted'
+        );
+        return;
+      }
+    }
+
     if (issue.markedStaleThisRun) {
       issueLogger.info(`marked stale this run, so don't check for updates`);
       await this._removeLabelsOnStatusTransition(
@@ -806,6 +1015,35 @@ export class IssuesProcessor {
       );
     }
 
+    if (
+      issue.isPullRequest &&
+      shouldRemoveStaleWhenUpdated &&
+      issue.markedStaleThisRun &&
+      staleLabelAddedThisRun &&
+      this.stalePullRequestTracker &&
+      !this.options.debugOnly
+    ) {
+      if (!creationDate) {
+        this.deferredIssues.add(issue.number);
+        issueLogger.warning(
+          'Deferring further processing because the stale-label event was not found'
+        );
+        return;
+      }
+      const baselineSaved = await this._captureStalePullRequestHead(
+        issue,
+        staleLabel,
+        creationDate
+      );
+      if (!baselineSaved || !this.operations.hasRemainingOperations()) {
+        this.deferredIssues.add(issue.number);
+        issueLogger.warning(
+          'Deferring further processing because the initial PR head baseline is unavailable or the operations limit is exhausted'
+        );
+        return;
+      }
+    }
+
     // The issue.updated_at and markedStaleOn are not always exactly in sync (they can be off by a second or 2)
     // isDateMoreRecentThan makes sure they are not the same date within a certain tolerance (15 seconds in this case)
     let issueHasUpdateSinceStale = isDateMoreRecentThan(
@@ -813,6 +1051,8 @@ export class IssuesProcessor {
       new Date(markedStaleOn),
       15
     );
+
+    let activityCheckUnavailable = false;
 
     // Check if the only update was the stale label being added
     if (
@@ -828,11 +1068,48 @@ export class IssuesProcessor {
       );
 
       if (onlyStaleLabelAdded) {
-        issueHasUpdateSinceStale = false;
-        issueLogger.info(
-          `Ignoring $$type update since only the stale label was added`
-        );
+        if (issue.isPullRequest && issueHasCommentsSinceStale) {
+          issueHasUpdateSinceStale = false;
+        } else if (issue.isPullRequest) {
+          let activity: 'changed' | 'unchanged' | 'unavailable';
+          if (this.stalePullRequestTracker) {
+            activity = await this._checkPullRequestHeadActivity(
+              issue,
+              staleLabel,
+              creationDate || markedStaleOn,
+              1 +
+                labelsToRemoveWhenUnstale.length +
+                (labelsToAddWhenUnstale.length > 0 ? 1 : 0)
+            );
+          } else if (this.options.debugOnly) {
+            activity = 'unchanged';
+          } else {
+            issueLogger.warning(
+              'Could not verify PR activity because PR head tracking is unavailable'
+            );
+            activity = 'unavailable';
+          }
+          if (activity === 'changed') {
+            issueHasUpdateSinceStale = true;
+          } else {
+            issueHasUpdateSinceStale = false;
+            activityCheckUnavailable = activity === 'unavailable';
+          }
+        } else {
+          issueHasUpdateSinceStale = false;
+          issueLogger.info(
+            `Ignoring $$type update since only the stale label was added`
+          );
+        }
       }
+    }
+
+    if (activityCheckUnavailable) {
+      this.deferredIssues.add(issue.number);
+      issueLogger.warning(
+        'Deferring further processing because PR head activity could not be verified'
+      );
+      return;
     }
 
     issueLogger.info(
@@ -850,7 +1127,17 @@ export class IssuesProcessor {
       issueLogger.info(
         `Remove the stale label since the $$type has been updated and the workflow should remove the stale label when updated`
       );
-      await this._removeStaleLabel(issue, staleLabel);
+      const staleLabelRemoved = await this._removeStaleLabel(issue, staleLabel);
+      if (staleLabelRemoved && issue.isPullRequest) {
+        issue.isStale = false;
+        if (creationDate) {
+          await this.stalePullRequestTracker?.remove(
+            issue.number,
+            staleLabel,
+            creationDate
+          );
+        }
+      }
 
       // Are there labels to remove or add when an issue is no longer stale?
       await this._removeLabelsOnStatusTransition(
@@ -886,7 +1173,21 @@ export class IssuesProcessor {
           issue.updated_at
         )}`
       );
-      await this._closeIssue(issue, closeMessage, closeLabel);
+      const issueClosed = await this._closeIssue(
+        issue,
+        closeMessage,
+        closeLabel
+      );
+      if (issueClosed && issue.isPullRequest) {
+        issue.isStale = false;
+      }
+      if (issueClosed && issue.isPullRequest && creationDate) {
+        await this.stalePullRequestTracker?.remove(
+          issue.number,
+          staleLabel,
+          creationDate
+        );
+      }
 
       if (this.options.deleteBranch && issue.pull_request) {
         issueLogger.info(
@@ -945,7 +1246,7 @@ export class IssuesProcessor {
     staleMessage: string,
     staleLabel: string,
     skipMessage: boolean
-  ): Promise<void> {
+  ): Promise<boolean> {
     const issueLogger: IssueLogger = new IssueLogger(issue);
 
     issueLogger.info(`Marking this $$type as stale`);
@@ -987,8 +1288,10 @@ export class IssuesProcessor {
           labels: [staleLabel]
         });
       }
+      return true;
     } catch (error) {
       issueLogger.error(`Error when adding a label: ${error.message}`);
+      return false;
     }
   }
 
@@ -997,7 +1300,7 @@ export class IssuesProcessor {
     issue: Issue,
     closeMessage?: string,
     closeLabel?: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const issueLogger: IssueLogger = new IssueLogger(issue);
 
     issueLogger.info(`Closing $$type for being stale`);
@@ -1054,8 +1357,10 @@ export class IssuesProcessor {
             'completed' | 'reopened' | 'not_planned' | null | undefined
         });
       }
+      return true;
     } catch (error) {
       issueLogger.error(`Error when updating this $$type: ${error.message}`);
+      return false;
     }
   }
 
@@ -1124,7 +1429,7 @@ export class IssuesProcessor {
     issue: Issue,
     label: string,
     isSubStep: Readonly<boolean> = false
-  ): Promise<void> {
+  ): Promise<boolean> {
     const issueLogger: IssueLogger = new IssueLogger(issue);
 
     issueLogger.info(
@@ -1152,12 +1457,14 @@ export class IssuesProcessor {
           isSubStep ? LoggerService.white('└── ') : ''
         }The label "${LoggerService.cyan(label)}" was removed`
       );
+      return true;
     } catch (error) {
       issueLogger.error(
         `${
           isSubStep ? LoggerService.white('└── ') : ''
         }Error when removing the label: "${LoggerService.cyan(error.message)}"`
       );
+      return false;
     }
   }
 
@@ -1294,15 +1601,16 @@ export class IssuesProcessor {
   private async _removeStaleLabel(
     issue: Issue,
     staleLabel: Readonly<string>
-  ): Promise<void> {
+  ): Promise<boolean> {
     const issueLogger: IssueLogger = new IssueLogger(issue);
 
     issueLogger.info(
       `The $$type is no longer stale. Removing the stale label...`
     );
 
-    await this._removeLabel(issue, staleLabel);
+    const removed = await this._removeLabel(issue, staleLabel);
     this.statistics?.incrementUndoStaleItemsCount(issue);
+    return removed;
   }
 
   private async _removeCloseLabel(
