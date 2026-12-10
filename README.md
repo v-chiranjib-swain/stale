@@ -64,7 +64,7 @@ After a complete scan, the action prunes entries for PRs that are closed or no l
 
 ### Detection limitations
 
-Detection is best-effort. Pushes between labeling and initial capture, or multiple pushes that return to the original SHA, can be missed. Updates within the existing 15-second tolerance may not trigger a SHA comparison. Overlapping runs can race while saving, using the same local staging path, or pruning entries; an older scan can remove a newer baseline. A missing baseline then triggers the conservative fallback. A workflow-level [`concurrency`](https://docs.github.com/en/actions/using-jobs/using-concurrency) group can reduce overlap but is optional.
+Detection is best-effort. Pushes between labeling and initial capture, or multiple pushes that return to the original SHA, can be missed. Updates within the existing 15-second tolerance may not trigger a SHA comparison. Overlapping runs can race while saving, using the same local staging path, or pruning entries; an older scan can remove a newer baseline. If a baseline is missing, the action retains the stale label and defers further processing for that run. A workflow-level [`concurrency`](https://docs.github.com/en/actions/using-jobs/using-concurrency) group can reduce overlap but is optional.
 
 If the stale label is removed and added again with the same timestamp, and the old cache entry could not be deleted, the action may reuse the old SHA baseline.
 
