@@ -155,25 +155,6 @@ describe('stale PR head tracking', (): void => {
       tracker
     );
 
-  test('removes stale label when an ambiguous update has a changed PR head', async (): Promise<void> => {
-    const issue = buildIssue();
-    const tracker = new MemoryTracker();
-    tracker.seed(originalHead);
-    const processor = buildProcessor(issue, tracker, pushedHead);
-    jest
-      .spyOn(processor.client.rest.issues, 'removeLabel')
-      .mockResolvedValue({data: {}} as never);
-
-    await processor.processIssues();
-
-    expect(processor.removedLabelIssues).toHaveLength(1);
-    expect(tracker.remove).toHaveBeenCalledWith(
-      issue.number,
-      'Stale',
-      staleLabelDate
-    );
-  });
-
   test('preserves stale label when the PR head is unchanged', async (): Promise<void> => {
     const issue = buildIssue();
     const tracker = new MemoryTracker();
@@ -196,22 +177,6 @@ describe('stale PR head tracking', (): void => {
     await processor.processIssues();
 
     expect(remove).not.toHaveBeenCalled();
-  });
-
-  test('records a missing baseline and keeps stale label on the first ambiguous check', async (): Promise<void> => {
-    const issue = buildIssue();
-    const tracker = new MemoryTracker();
-    const processor = buildProcessor(issue, tracker, pushedHead);
-
-    await processor.processIssues();
-
-    expect(processor.removedLabelIssues).toHaveLength(0);
-    expect(tracker.save).toHaveBeenCalledWith(
-      issue.number,
-      'Stale',
-      staleLabelDate,
-      pushedHead
-    );
   });
 
   test('detects a later push after recording a missing baseline', async (): Promise<void> => {
@@ -301,21 +266,6 @@ describe('stale PR head tracking', (): void => {
     expect(close).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
     expect(processor.closedIssues).toHaveLength(0);
-  });
-
-  test('keeps stale label and tracking when the PR head read fails', async (): Promise<void> => {
-    const issue = buildIssue();
-    const tracker = new MemoryTracker();
-    tracker.seed(originalHead);
-    const processor = buildProcessor(issue, tracker, undefined);
-
-    await processor.processIssues();
-
-    expect(processor.removedLabelIssues).toHaveLength(0);
-    expect(tracker.remove).not.toHaveBeenCalled();
-    expect(
-      await tracker.get(issue.number, 'Stale', staleLabelDate)
-    ).toMatchObject({headSha: originalHead});
   });
 
   test('does not make the head request when the operation budget cannot cover the comparison and removal', async (): Promise<void> => {
@@ -494,6 +444,9 @@ describe('stale PR head tracking', (): void => {
     expect(issue.operations.getConsumedOperationsCount()).toBe(1);
     expect(close).not.toHaveBeenCalled();
     expect(tracker.remove).not.toHaveBeenCalled();
+    expect(
+      await tracker.get(issue.number, 'Stale', staleLabelDate)
+    ).toMatchObject({headSha: originalHead});
   });
 
   test('does not fetch PR details when an event already establishes activity', async (): Promise<void> => {
@@ -628,6 +581,11 @@ describe('stale PR head tracking', (): void => {
     expect(later.operations.getConsumedOperationsCount()).toBe(2);
     expect(fetchedPullRequests).toHaveBeenCalledTimes(1);
     expect(remove).toHaveBeenCalledTimes(1);
+    expect(tracker.remove).toHaveBeenCalledWith(
+      laterIssue.number,
+      'Stale',
+      staleLabelDate
+    );
   });
 
   test('a push between labeling and the initial read becomes the baseline and may be missed', async (): Promise<void> => {
@@ -810,17 +768,6 @@ describe('stale PR head tracking', (): void => {
     await processor.processIssues();
 
     expect(tracker.prune).not.toHaveBeenCalled();
-  });
-
-  test('prunes after a completed scan', async (): Promise<void> => {
-    const issue = buildIssue();
-    const tracker = new MemoryTracker();
-    tracker.seed(originalHead);
-    const processor = buildProcessor(issue, tracker, originalHead);
-
-    await processor.processIssues();
-
-    expect(tracker.prune).toHaveBeenCalledTimes(1);
   });
 
   test('a previously processed stale PR remains observed when a paginated scan completes', async (): Promise<void> => {

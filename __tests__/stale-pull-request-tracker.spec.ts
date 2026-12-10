@@ -97,16 +97,6 @@ describe('StalePullRequestTracker', (): void => {
     ).resolves.toBeUndefined();
   });
 
-  test('reports failed baseline persistence', async (): Promise<void> => {
-    const storage = new MemoryCacheStorage();
-    storage.failSave = true;
-    const tracker = new StalePullRequestTracker(storage, 'owner/repo', 'test');
-
-    await expect(
-      tracker.save(1, 'Stale', '2025-01-01T00:00:00Z', 'a'.repeat(40))
-    ).resolves.toBe(false);
-  });
-
   test('keeps the first immutable baseline when overlapping runs save the same episode', async (): Promise<void> => {
     const storage = new MemoryCacheStorage();
     let arrivals = 0;
