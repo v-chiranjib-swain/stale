@@ -4,6 +4,7 @@ import {isValidDate} from './functions/dates/is-valid-date.js';
 import {IIssuesProcessorOptions} from './interfaces/issues-processor-options.js';
 import {Issue} from './classes/issue.js';
 import {getStateInstance} from './services/state.service.js';
+import {getStalePullRequestTracker} from './services/stale-pull-request-tracker.service.js';
 
 async function _run(): Promise<void> {
   try {
@@ -11,8 +12,13 @@ async function _run(): Promise<void> {
 
     const state = getStateInstance(args);
     await state.restore();
+    const stalePullRequestTracker = getStalePullRequestTracker(args.debugOnly);
 
-    const issueProcessor: IssuesProcessor = new IssuesProcessor(args, state);
+    const issueProcessor: IssuesProcessor = new IssuesProcessor(
+      args,
+      state,
+      stalePullRequestTracker
+    );
 
     const rateLimitAtStart = await issueProcessor.getRateLimit();
     if (rateLimitAtStart) {
