@@ -50,7 +50,7 @@ configured for the repo.
 
 ### PR head SHA tracking
 
-For PRs with [remove-stale-when-updated](#remove-stale-when-updated) enabled, the action attempts to capture a head SHA baseline after adding the stale label. On a later run, if `updated_at` is more than 15 seconds after the stale-label event and issue events show only stale-label activity, it compares the current head with the baseline. A changed head can remove the stale label during a scheduled run without a `pull_request.synchronize` trigger. Comments and other recognized activity follow the existing behavior.
+For PRs with [remove-stale-when-updated](#remove-stale-when-updated) enabled, the action attempts to capture a head SHA baseline after adding the stale label. On a later run, if `updated_at` is more than 15 seconds after the stale-label event and issue events show only stale-label activity, it compares the current head with the baseline. A changed head can remove the stale label during a scheduled run. Comments and other recognized activity follow the existing behavior.
 
 The initial capture and comparison can each require a PR read, counted toward [operations-per-run](#operations-per-run). If a baseline is missing, the action attempts to save the current head, keeps the label, and skips further PR processing, including closure, for that run. It also defers the PR when required verification or saving fails or the operation limit prevents verification or removal. Earlier pushes cannot be inferred from a new baseline.
 
@@ -60,13 +60,13 @@ SHA tracking uses the Actions cache separately from pagination state. Keys isola
 
 Storage is best-effort: cache availability, eviction, permissions, and branch visibility affect reuse. Cache restore and save use workflow runtime credentials; the configured repository token needs Actions read permission to list caches and Actions write permission to delete them through the [GitHub REST API](https://docs.github.com/en/rest/actions/cache). These REST requests are separate from the PR reads counted by `operations-per-run`.
 
-After a complete scan, the action prunes entries for PRs that are closed or no longer stale. It does not prune after an operation-limited scan; listing or deletion failures can leave entries for a later attempt and do not stop normal issue processing.
+After a complete scan, the action prunes entries for PRs that are closed or no longer stale. Incomplete scans, including those stopped by the operation limit, do not prune entries. Listing or deletion failures can leave entries for a later attempt and do not stop normal issue processing.
 
 ### Detection limitations
 
-Detection is best-effort. Pushes between labeling and initial capture, multiple pushes that return to the original SHA, and updates within the existing 15-second tolerance can be missed. Overlapping runs can race while saving, using the same local staging path, or pruning entries; an older scan can remove a newer baseline. A missing baseline then triggers the conservative fallback. A workflow-level [`concurrency`](https://docs.github.com/en/actions/using-jobs/using-concurrency) group can reduce overlap but is optional.
+Detection is best-effort. Pushes between labeling and initial capture, or multiple pushes that return to the original SHA, can be missed. Updates within the existing 15-second tolerance may not trigger a SHA comparison. Overlapping runs can race while saving, using the same local staging path, or pruning entries; an older scan can remove a newer baseline. A missing baseline then triggers the conservative fallback. A workflow-level [`concurrency`](https://docs.github.com/en/actions/using-jobs/using-concurrency) group can reduce overlap but is optional.
 
-Episodes are identified by the stale-label event timestamp. If a label is removed and re-added at the same timestamp and deletion of the previous baseline failed, the old baseline may be reused.
+If the stale label is removed and added again with the same timestamp, and the old cache entry could not be deleted, the action may reuse the old SHA baseline.
 
 ## All options
 
